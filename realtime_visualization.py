@@ -298,7 +298,199 @@ class RealTimeMetroApp(MetroVisualizationApp):
         
         self.realtime_update_counter += 1
         
+        self._execute_closed_loop(data_points)
+        
         self.root.after(0, self.update_realtime_display)
+    
+    def _execute_closed_loop(self, data_points: List[RealTimeData]):
+        if not self.is_realtime_mode:
+            return
+        
+        loop_step = self.realtime_update_counter % 5
+        
+        if loop_step == 1:
+            self._loop_step1_data_ingestion(data_points)
+        
+        if loop_step == 2:
+            self._loop_step2_incremental_training(data_points)
+        
+        if loop_step == 3:
+            self._loop_step3_risk_prediction()
+        
+        if loop_step == 4:
+            self._loop_step4_route_recalculation()
+        
+        if loop_step == 0:
+            self._loop_step5_user_notification()
+    
+    def _loop_step1_data_ingestion(self, data_points: List[RealTimeData]):
+        if not data_points:
+            return
+        
+        if self.path_recommender:
+            current_period = self._determine_current_period()
+            
+            realtime_weights = {}
+            for dp in data_points:
+                realtime_weights[dp.station_name] = dp.congestion_index
+            
+            if realtime_weights:
+                self.path_recommender.inject_prediction_weights(
+                    prediction_data=realtime_weights,
+                    period=current_period,
+                    merge_strategy="prediction_bias"
+                )
+    
+    def _loop_step2_incremental_training(self, data_points: List[RealTimeData]):
+        if not self.prediction_manager or not data_points:
+            return
+        
+        training_data = []
+        for dp in data_points:
+            training_data.append({
+                "station_name": dp.station_name,
+                "timestamp": dp.timestamp,
+                "congestion_index": dp.congestion_index,
+                "total_flow": dp.total_flow
+            })
+        
+        if training_data:
+            df = pd.DataFrame(training_data)
+            
+            for station in df["station_name"].unique():
+                if station not in self.prediction_manager.predictors:
+                    station_df = df[df["station_name"] == station]
+                    if len(station_df) >= 5:
+                        self.prediction_manager.train_station(station, station_df)
+    
+    def _loop_step3_risk_prediction(self):
+        if not self.prediction_manager:
+            return
+        
+        threshold = float(self.alert_threshold_var.get())
+        
+        high_risk = self.prediction_manager.find_high_risk_stations(
+            threshold=threshold,
+            horizon_hours=2
+        )
+        
+        if high_risk and self.path_recommender:
+            predicted_weights = {}
+            for risk in high_risk:
+                predicted_weights[risk["station_name"]] = risk["predicted_congestion"]
+            
+            if predicted_weights:
+                current_period = self._determine_current_period()
+                self.path_recommender.inject_prediction_weights(
+                    prediction_data=predicted_weights,
+                    period=current_period,
+                    merge_strategy="replace"
+                )
+    
+    def _loop_step4_route_recalculation(self):
+        if not self.path_recommender:
+            return
+        
+        monitored_route = self.path_recommender.get_monitored_route()
+        if not monitored_route:
+            return
+        
+        threshold = float(self.alert_threshold_var.get())
+        period = monitored_route.get("period", "平峰")
+        
+        def on_route_changed(result):
+            if result["path_changed"]:
+                old_path_str = " -> ".join(result["old_path"])
+                new_path_str = " -> ".join(result["new_path"])
+                
+                self.root.after(0, lambda: self._notify_route_change(
+                    old_path=old_path_str,
+                    new_path=new_path_str,
+                    reason=result["reason"],
+                    new_recommendation=result["new_recommendation"]
+                ))
+        
+        result = self.path_recommender.check_route_risk_and_recalculate(
+            risk_threshold=threshold,
+            period=period,
+            notify_callback=on_route_changed
+        )
+        
+        if result and result["path_changed"]:
+            self.root.after(0, self._refresh_path_display)
+    
+    def _loop_step5_user_notification(self):
+        if self.alert_system:
+            stats = self.alert_system.get_stats()
+            
+            if stats.get("active_alerts_count", 0) > 0:
+                self.status_label.config(
+                    text=f"⚠️ 系统检测到 {stats['active_alerts_count']} 个活跃预警，正在监控路线..."
+                )
+        
+        if self.path_recommender:
+            monitored_route = self.path_recommender.get_monitored_route()
+            if monitored_route:
+                last_recalc = monitored_route.get("last_recalculated")
+                if last_recalc:
+                    elapsed = (datetime.now() - last_recalc).total_seconds()
+                    if elapsed < 60:
+                        self.add_alert_message(
+                            f"[监控] 路线已最近更新 ({int(elapsed)}秒前)", 
+                            "info"
+                        )
+    
+    def _determine_current_period(self) -> str:
+        hour = datetime.now().hour
+        
+        if 7 <= hour < 9:
+            return "早高峰"
+        elif 9 <= hour < 17:
+            return "平峰"
+        elif 17 <= hour < 19:
+            return "晚高峰"
+        else:
+            return "夜间"
+    
+    def _notify_route_change(self, old_path: str, new_path: str, reason: str, new_recommendation: Dict):
+        self.add_alert_message(
+            f"🔄 路线已自动更新! 原因: {reason}",
+            "danger"
+        )
+        self.add_alert_message(
+            f"  原路线: {old_path}",
+            "warning"
+        )
+        self.add_alert_message(
+            f"  新路线: {new_path}",
+            "info"
+        )
+        
+        if hasattr(self, 'current_recommendations'):
+            self.current_recommendations = [new_recommendation]
+            self.display_path_details(new_recommendation)
+            
+            self.highlighted_path = new_recommendation["result"]["path"]
+            self.refresh_network_plot()
+    
+    def _refresh_path_display(self):
+        if not hasattr(self, 'current_recommendations') or not self.current_recommendations:
+            return
+        
+        best = self.current_recommendations[0]
+        path = best["result"]["path"]
+        
+        start = best["result"]["path"][0] if path else ""
+        end = best["result"]["path"][-1] if len(path) > 1 else start
+        period = self.path_period_var.get()
+        
+        self.path_detail_text.delete(1.0, tk.END)
+        self.display_path_details(best)
+        
+        self.highlighted_path = path
+        self.refresh_network_plot()
+        
+        self.status_label.config(text=f"路线已更新: {start} -> {end}")
     
     def on_alert(self, alert: Alert):
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -814,23 +1006,112 @@ class RealTimeMetroApp(MetroVisualizationApp):
             messagebox.showinfo("提示", "没有需要确认的活跃预警")
     
     def query_paths(self):
-        super().query_paths()
+        start = self.start_station_var.get()
+        end = self.end_station_var.get()
+        period = self.path_period_var.get()
         
-        if self.alert_system and hasattr(self, 'current_recommendations') and self.current_recommendations:
-            best = self.current_recommendations[0]
-            path = best["result"]["path"]
-            start = self.start_station_var.get()
-            end = self.end_station_var.get()
-            period = self.path_period_var.get()
+        if not start or not end:
+            messagebox.showwarning("警告", "请选择起点和终点站")
+            return
+        
+        if start == end:
+            messagebox.showwarning("警告", "起点和终点站不能相同")
+            return
+        
+        self.status_label.config(text=f"正在注入预测权重并查询路径: {start} -> {end}...")
+        self.root.update()
+        
+        prediction_weights = {}
+        
+        if self.prediction_manager and self.is_realtime_mode:
+            self.add_alert_message(f"[步骤1/4] 获取 {start} 到 {end} 路径的预测拥挤度...", "info")
             
-            self.monitored_route_id = self.alert_system.monitor_route(
-                start=start,
-                end=end,
-                path=path,
-                period=period
+            path_stations = self._get_path_stations(start, end, period)
+            
+            if path_stations:
+                for station in path_stations:
+                    target_time = datetime.now() + timedelta(hours=1)
+                    prediction = self.prediction_manager.get_congestion_forecast(station, target_time)
+                    
+                    if prediction:
+                        prediction_weights[station] = prediction.predicted_value
+                        self.add_alert_message(f"  预测 {station}: {prediction.predicted_value:.1f}", "info")
+                    else:
+                        prediction_weights[station] = 50.0
+        
+        if self.path_recommender and prediction_weights:
+            self.add_alert_message(f"[步骤2/4] 注入预测权重到路径推荐器...", "info")
+            
+            inject_stats = self.path_recommender.inject_prediction_weights(
+                prediction_data=prediction_weights,
+                period=period,
+                merge_strategy="prediction_bias"
             )
             
-            self.add_alert_message(f"开始监控路线: {start} -> {end}", "info")
+            self.add_alert_message(f"  注入完成: 更新 {inject_stats['stations_updated']} 个站点权重", "info")
+            
+            self.add_alert_message(f"[步骤3/4] 注入权重到图结构...", "info")
+            updated_nodes = self.path_recommender.inject_node_weights_to_graph(period)
+            self.add_alert_message(f"  完成: 更新 {updated_nodes} 个节点和边权重", "info")
+        
+        self.add_alert_message(f"[步骤4/4] 计算路径推荐...", "info")
+        
+        if self.path_recommender:
+            comparison = self.path_recommender.compare_paths(start, end, period)
+            recommendations = self.path_recommender.recommend_paths(start, end, period)
+            
+            for item in self.comparison_tree.get_children():
+                self.comparison_tree.delete(item)
+            
+            self.current_recommendations = recommendations.get("recommendations", [])
+            
+            if not comparison.empty:
+                for _, row in comparison.iterrows():
+                    self.comparison_tree.insert("", tk.END, values=tuple(row))
+                
+                if self.current_recommendations:
+                    self.display_path_details(self.current_recommendations[0])
+                    
+                    best = self.current_recommendations[0]
+                    path = best["result"]["path"]
+                    
+                    if self.path_recommender:
+                        self.path_recommender.set_monitored_route(
+                            start=start,
+                            end=end,
+                            path=path,
+                            period=period
+                        )
+                    
+                    if self.alert_system:
+                        self.monitored_route_id = self.alert_system.monitor_route(
+                            start=start,
+                            end=end,
+                            path=path,
+                            period=period
+                        )
+                    
+                    self.add_alert_message(f"路径查询完成！推荐路线: {best['label']}", "info")
+                    self.status_label.config(text=f"路径查询完成: {start} -> {end}")
+            else:
+                self.status_label.config(text="未找到可用路径")
+                self.add_alert_message("未找到可用路径", "warning")
+    
+    def _get_path_stations(self, start: str, end: str, period: str) -> List[str]:
+        if not self.path_recommender:
+            return []
+        
+        initial_recommendations = self.path_recommender.recommend_paths(start, end, period)
+        
+        if "error" in initial_recommendations:
+            return []
+        
+        all_stations = set()
+        for rec in initial_recommendations.get("recommendations", []):
+            path = rec["result"]["path"]
+            all_stations.update(path)
+        
+        return list(all_stations)
     
     def on_destroy(self):
         self.stop_realtime_mode()

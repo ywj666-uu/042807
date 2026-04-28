@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 from typing import Dict, List, Tuple, Optional
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 import os
 
 
@@ -38,6 +39,11 @@ class PathRecommender:
         self.congestion_df = None
         self.convenience_df = None
         self.station_congestion = {}
+        
+        self.dynamic_weights: Dict[str, Dict[str, float]] = {}
+        self.weight_injection_timestamp: Optional[datetime] = None
+        self.monitored_route: Optional[Dict] = None
+        
         self._load_data()
         self._build_weighted_graph()
     
@@ -66,6 +72,9 @@ class PathRecommender:
             )
     
     def _get_station_congestion(self, station: str, period: str = "平峰") -> float:
+        if period in self.dynamic_weights and station in self.dynamic_weights[period]:
+            return self.dynamic_weights[period][station]
+        
         return self.station_congestion.get(period, {}).get(station, 50.0)
     
     def _build_weighted_graph(self):
@@ -379,6 +388,206 @@ class PathRecommender:
         if station not in self.G.nodes():
             return False
         return self.G.nodes[station].get("is_transfer", False)
+    
+    def inject_prediction_weights(self, prediction_data: Dict[str, float], 
+                                   period: str = "平峰",
+                                   merge_strategy: str = "replace") -> Dict:
+        if period not in self.dynamic_weights:
+            self.dynamic_weights[period] = {}
+        
+        stats = {
+            "period": period,
+            "stations_updated": 0,
+            "stations_added": 0,
+            "merge_strategy": merge_strategy
+        }
+        
+        for station, predicted_congestion in prediction_data.items():
+            if station not in self.G.nodes():
+                continue
+            
+            clamped_value = max(0.0, min(100.0, float(predicted_congestion)))
+            
+            if merge_strategy == "replace":
+                self.dynamic_weights[period][station] = clamped_value
+                if station not in self.station_congestion.get(period, {}):
+                    stats["stations_added"] += 1
+                else:
+                    stats["stations_updated"] += 1
+                    
+            elif merge_strategy == "average":
+                base_value = self._get_station_congestion(station, period)
+                self.dynamic_weights[period][station] = (base_value + clamped_value) / 2.0
+                stats["stations_updated"] += 1
+                
+            elif merge_strategy == "prediction_bias":
+                base_value = self._get_station_congestion(station, period)
+                self.dynamic_weights[period][station] = base_value * 0.3 + clamped_value * 0.7
+                stats["stations_updated"] += 1
+        
+        self.weight_injection_timestamp = datetime.now()
+        
+        return stats
+    
+    def inject_node_weights_to_graph(self, period: str = "平峰") -> int:
+        updated_count = 0
+        
+        for node in self.G.nodes():
+            congestion = self._get_station_congestion(node, period)
+            
+            if congestion >= 80:
+                weight_factor = 3.0
+            elif congestion >= 60:
+                weight_factor = 2.0
+            elif congestion >= 40:
+                weight_factor = 1.5
+            else:
+                weight_factor = 1.0
+            
+            current_attrs = dict(self.G.nodes[node])
+            current_attrs.update({
+                "dynamic_congestion": congestion,
+                "weight_factor": weight_factor,
+                "last_updated": datetime.now().isoformat()
+            })
+            self.G.nodes[node].update(current_attrs)
+            updated_count += 1
+        
+        for u, v, data in self.G.edges(data=True):
+            if not data.get("is_transfer", False):
+                u_congestion = self._get_station_congestion(u, period)
+                v_congestion = self._get_station_congestion(v, period)
+                avg_congestion = (u_congestion + v_congestion) / 2.0
+                
+                base_time = data.get("travel_time", 3.0)
+                base_distance = data.get("distance", 2.0)
+                
+                congestion_factor = 1.0 + (avg_congestion / 100.0) * 2.0
+                
+                adjusted_time = base_time * congestion_factor
+                
+                data["dynamic_congestion_factor"] = congestion_factor
+                data["adjusted_travel_time"] = adjusted_time
+                data["last_weight_update"] = datetime.now().isoformat()
+        
+        return updated_count
+    
+    def clear_dynamic_weights(self, period: str = None) -> int:
+        cleared_count = 0
+        
+        if period:
+            if period in self.dynamic_weights:
+                cleared_count = len(self.dynamic_weights[period])
+                del self.dynamic_weights[period]
+        else:
+            for period_weights in self.dynamic_weights.values():
+                cleared_count += len(period_weights)
+            self.dynamic_weights.clear()
+        
+        self.weight_injection_timestamp = None
+        
+        return cleared_count
+    
+    def get_current_weights(self, period: str = "平峰") -> Dict[str, float]:
+        if period in self.dynamic_weights:
+            return dict(self.dynamic_weights[period])
+        
+        base_weights = self.station_congestion.get(period, {})
+        return {k: v for k, v in base_weights.items()}
+    
+    def get_weight_injection_info(self) -> Dict:
+        return {
+            "is_injected": len(self.dynamic_weights) > 0,
+            "injection_timestamp": self.weight_injection_timestamp.isoformat() if self.weight_injection_timestamp else None,
+            "periods_with_injected_weights": list(self.dynamic_weights.keys()),
+            "total_injected_stations": sum(len(v) for v in self.dynamic_weights.values())
+        }
+    
+    def set_monitored_route(self, start: str, end: str, path: List[str], period: str = "平峰"):
+        self.monitored_route = {
+            "start": start,
+            "end": end,
+            "path": path,
+            "period": period,
+            "set_at": datetime.now(),
+            "last_recalculated": None
+        }
+    
+    def get_monitored_route(self) -> Optional[Dict]:
+        return self.monitored_route
+    
+    def clear_monitored_route(self):
+        self.monitored_route = None
+    
+    def force_recalculate_monitored_route(self, 
+                                          reason: str = "动态权重更新",
+                                          notify_callback: Callable = None) -> Optional[Dict]:
+        if not self.monitored_route:
+            return None
+        
+        start = self.monitored_route["start"]
+        end = self.monitored_route["end"]
+        period = self.monitored_route["period"]
+        old_path = self.monitored_route["path"]
+        
+        recommendations = self.recommend_paths(start, end, period)
+        
+        if "error" in recommendations or not recommendations["recommendations"]:
+            return None
+        
+        best_rec = recommendations["recommendations"][0]
+        new_path = best_rec["result"]["path"]
+        
+        path_changed = old_path != new_path
+        
+        result = {
+            "old_path": old_path,
+            "new_path": new_path,
+            "path_changed": path_changed,
+            "reason": reason,
+            "new_recommendation": best_rec,
+            "recalculated_at": datetime.now()
+        }
+        
+        if path_changed:
+            self.monitored_route["path"] = new_path
+            self.monitored_route["last_recalculated"] = datetime.now()
+            
+            if notify_callback:
+                try:
+                    notify_callback(result)
+                except Exception as e:
+                    print(f"[PathRecommender] 通知回调错误: {e}")
+        
+        return result
+    
+    def check_route_risk_and_recalculate(self, 
+                                           risk_threshold: float = 75.0,
+                                           period: str = "平峰",
+                                           notify_callback: Callable = None) -> Optional[Dict]:
+        if not self.monitored_route:
+            return None
+        
+        path = self.monitored_route["path"]
+        risky_stations = []
+        
+        for station in path:
+            congestion = self._get_station_congestion(station, period)
+            if congestion >= risk_threshold:
+                risky_stations.append({
+                    "station": station,
+                    "congestion": congestion
+                })
+        
+        if not risky_stations:
+            return None
+        
+        reason = f"检测到高风险站点: {', '.join([s['station'] for s in risky_stations])}"
+        
+        return self.force_recalculate_monitored_route(
+            reason=reason,
+            notify_callback=notify_callback
+        )
 
 
 if __name__ == "__main__":
