@@ -36,6 +36,18 @@ from realtime_data_stream import RealTimeDataStream, RealTimeData, APISimulator
 from prediction_model import PredictionManager, PredictionResult
 from alert_system import AlertSystem, Alert, AlertLevel, RouteUpdate
 
+from async_event_engine import (
+    AsyncEventEngine,
+    EventBus,
+    EventType,
+    Event,
+    DataBatch,
+    SlidingWindowManager,
+    WeightChangeDetector,
+    RouteRecalculationTrigger,
+    AsyncBatchProcessor
+)
+
 
 class RealTimeMetroApp(MetroVisualizationApp):
     def __init__(self, root):
@@ -54,6 +66,12 @@ class RealTimeMetroApp(MetroVisualizationApp):
         self.monitored_route_id: Optional[str] = None
         
         self.realtime_update_counter = 0
+        
+        self.async_engine: Optional[AsyncEventEngine] = None
+        self._async_engine_initialized = False
+        
+        self._last_aggregated_weights: Dict[str, float] = {}
+        self._high_risk_stations_cache: List[str] = []
         
         super().__init__(root)
     
@@ -231,12 +249,17 @@ class RealTimeMetroApp(MetroVisualizationApp):
             
             self.api_simulator = APISimulator(self.realtime_stream)
             
+            self._init_async_engine(threshold)
+            
             self.realtime_stream.subscribe(self.on_realtime_data)
             self.alert_system.subscribe_alerts(self.on_alert)
             self.alert_system.subscribe_route_updates(self.on_route_update)
             
             self.realtime_stream.start()
             self.alert_system.start_monitoring()
+            
+            if self.async_engine:
+                self.async_engine.start()
             
             self.is_realtime_mode = True
             self.mode_indicator.config(text="🔴 实时模式", foreground='#FF0000')
@@ -245,6 +268,7 @@ class RealTimeMetroApp(MetroVisualizationApp):
             
             self.add_alert_message("实时模式已启动！", "info")
             self.add_alert_message(f"更新间隔: {interval}秒, 预警阈值: {threshold}%", "info")
+            self.add_alert_message(f"架构: 异步事件驱动 + 5秒滑动窗口 + 条件触发", "info")
             
             self.status_label.config(text="实时模式已启动")
             
@@ -261,6 +285,10 @@ class RealTimeMetroApp(MetroVisualizationApp):
         self.status_label.config(text="正在停止实时模式...")
         
         try:
+            if self.async_engine:
+                self.async_engine.stop()
+                self._async_engine_initialized = False
+            
             if self.alert_system:
                 self.alert_system.stop_monitoring()
             
@@ -278,6 +306,13 @@ class RealTimeMetroApp(MetroVisualizationApp):
                 stats = self.alert_system.get_stats()
                 self.add_alert_message(f"本次会话统计: {stats['total_alerts_generated']} 个预警", "info")
             
+            if self.async_engine:
+                engine_stats = self.async_engine.get_stats()
+                self.add_alert_message(
+                    f"异步引擎: {engine_stats['batch_processor']['completed_tasks_count']} 个任务完成", 
+                    "info"
+                )
+            
             self.status_label.config(text="实时模式已停止")
             
         except Exception as e:
@@ -292,17 +327,65 @@ class RealTimeMetroApp(MetroVisualizationApp):
             except ValueError:
                 pass
     
+    def _init_async_engine(self, threshold: float):
+        if self._async_engine_initialized:
+            return
+            
+        self.async_engine = AsyncEventEngine(
+            window_duration_seconds=5.0,
+            congestion_threshold=threshold,
+            significant_change_threshold=15.0,
+            max_workers=4
+        )
+        
+        self.async_engine.register_handler(
+            "batch_training", 
+            self._async_batch_training_handler
+        )
+        self.async_engine.register_handler(
+            "weight_update", 
+            self._async_weight_update_handler
+        )
+        
+        self.async_engine.subscribe(
+            EventType.WINDOW_CLOSED,
+            self._on_window_closed_event
+        )
+        self.async_engine.subscribe(
+            EventType.HIGH_RISK_DETECTED,
+            self._on_high_risk_event
+        )
+        self.async_engine.subscribe(
+            EventType.WEIGHT_SIGNIFICANT_CHANGE,
+            self._on_weight_change_event
+        )
+        self.async_engine.subscribe(
+            EventType.ROUTE_RECALCULATION_NEEDED,
+            self._on_route_recalc_needed_event
+        )
+        self.async_engine.subscribe(
+            EventType.BATCH_PROCESSING_COMPLETE,
+            self._on_batch_complete_event
+        )
+        
+        self._async_engine_initialized = True
+        self.add_alert_message("[异步引擎] 初始化完成，5秒滑动窗口已启动", "info")
+        
     def on_realtime_data(self, data_points: List[RealTimeData]):
         for dp in data_points:
             self.realtime_congestion[dp.station_name] = dp.congestion_index
         
         self.realtime_update_counter += 1
         
-        self._execute_closed_loop(data_points)
+        if self.async_engine and self._async_engine_initialized:
+            for dp in data_points:
+                self.async_engine.submit_data(dp)
+        else:
+            self._execute_closed_loop_legacy(data_points)
         
         self.root.after(0, self.update_realtime_display)
     
-    def _execute_closed_loop(self, data_points: List[RealTimeData]):
+    def _execute_closed_loop_legacy(self, data_points: List[RealTimeData]):
         if not self.is_realtime_mode:
             return
         
@@ -439,6 +522,264 @@ class RealTimeMetroApp(MetroVisualizationApp):
                             f"[监控] 路线已最近更新 ({int(elapsed)}秒前)", 
                             "info"
                         )
+    
+    def _async_batch_training_handler(self, batch: DataBatch) -> Dict:
+        if not self.prediction_manager:
+            return {"status": "skipped", "reason": "no_prediction_manager"}
+        
+        aggregates = batch.get_station_aggregates()
+        
+        training_data = []
+        for station, agg in aggregates.items():
+            training_data.append({
+                "station_name": station,
+                "timestamp": batch.end_time,
+                "congestion_index": agg["avg"],
+                "total_flow": agg["count"] * 100
+            })
+        
+        if not training_data:
+            return {"status": "skipped", "reason": "no_data"}
+        
+        df = pd.DataFrame(training_data)
+        
+        trained_count = 0
+        for station in df["station_name"].unique():
+            if station not in self.prediction_manager.predictors:
+                station_df = df[df["station_name"] == station]
+                if len(station_df) >= 1:
+                    try:
+                        self.prediction_manager.train_station(station, station_df)
+                        trained_count += 1
+                    except Exception as e:
+                        print(f"[异步训练] 训练 {station} 失败: {e}")
+        
+        return {
+            "status": "completed",
+            "batch_id": batch.batch_id,
+            "stations_processed": len(aggregates),
+            "new_stations_trained": trained_count,
+            "window_duration_seconds": (batch.end_time - batch.start_time).total_seconds()
+        }
+    
+    def _async_weight_update_handler(self, batch: DataBatch) -> Dict:
+        if not self.path_recommender:
+            return {"status": "skipped", "reason": "no_path_recommender"}
+        
+        aggregates = batch.get_station_aggregates()
+        
+        current_period = self._determine_current_period()
+        
+        realtime_weights = {}
+        for station, agg in aggregates.items():
+            realtime_weights[station] = agg["latest"]
+        
+        self._last_aggregated_weights = dict(realtime_weights)
+        
+        if realtime_weights:
+            self.path_recommender.inject_prediction_weights(
+                prediction_data=realtime_weights,
+                period=current_period,
+                merge_strategy="prediction_bias"
+            )
+        
+        return {
+            "status": "completed",
+            "batch_id": batch.batch_id,
+            "stations_updated": len(realtime_weights),
+            "period": current_period,
+            "sample_count": batch.total_points
+        }
+    
+    def _on_window_closed_event(self, event: Event):
+        batch = event.data.get("batch")
+        if not batch:
+            return
+        
+        def update_ui():
+            self.add_alert_message(
+                f"[滑动窗口] 窗口 {batch.batch_id} 已关闭: {batch.total_points} 个数据点, {batch.station_count} 个站点",
+                "info"
+            )
+        
+        self.root.after(0, update_ui)
+        
+        self._async_risk_detection()
+    
+    def _async_risk_detection(self) -> Dict:
+        if not self.prediction_manager:
+            return {"status": "skipped", "reason": "no_prediction_manager"}
+        
+        try:
+            threshold = float(self.alert_threshold_var.get())
+        except ValueError:
+            threshold = 70.0
+        
+        high_risk = self.prediction_manager.find_high_risk_stations(
+            threshold=threshold,
+            horizon_hours=2
+        )
+        
+        if high_risk:
+            self._high_risk_stations_cache = [r["station_name"] for r in high_risk]
+            
+            if self.path_recommender:
+                predicted_weights = {}
+                for risk in high_risk:
+                    predicted_weights[risk["station_name"]] = risk["predicted_congestion"]
+                
+                if predicted_weights:
+                    current_period = self._determine_current_period()
+                    self.path_recommender.inject_prediction_weights(
+                        prediction_data=predicted_weights,
+                        period=current_period,
+                        merge_strategy="replace"
+                    )
+        
+        return {
+            "status": "completed",
+            "high_risk_count": len(high_risk),
+            "high_risk_stations": [r["station_name"] for r in high_risk],
+            "threshold": threshold
+        }
+    
+    def _on_high_risk_event(self, event: Event):
+        stations = event.data.get("stations", [])
+        
+        def update_ui():
+            if stations:
+                self.add_alert_message(
+                    f"[风险预警] 检测到 {len(stations)} 个高风险站点: {', '.join(stations[:3])}",
+                    "danger"
+                )
+                
+                self._check_and_trigger_conditional_route_recalc()
+        
+        self.root.after(0, update_ui)
+    
+    def _on_weight_change_event(self, event: Event):
+        stations = event.data.get("stations", [])
+        
+        def update_ui():
+            if stations:
+                self.add_alert_message(
+                    f"[权重变化] {len(stations)} 个站点权重发生显著变化: {', '.join(stations[:3])}",
+                    "warning"
+                )
+                
+                self._check_and_trigger_conditional_route_recalc()
+        
+        self.root.after(0, update_ui)
+    
+    def _on_route_recalc_needed_event(self, event: Event):
+        trigger_result = event.data
+        
+        def update_ui():
+            if trigger_result.get("should_recalculate"):
+                reason = trigger_result.get("reason", "unknown")
+                self.add_alert_message(
+                    f"[条件触发] 需要重新计算路线，原因: {reason}",
+                    "warning"
+                )
+                
+                self._execute_conditional_route_recalculation()
+        
+        self.root.after(0, update_ui)
+    
+    def _on_batch_complete_event(self, event: Event):
+        result = event.data
+        
+        def update_ui():
+            if result.get("success"):
+                task_name = result.get("task_name", "unknown")
+                elapsed = result.get("elapsed_seconds", 0)
+                
+                if task_name == "batch_training":
+                    stats = result.get("result", {})
+                    if stats:
+                        self.add_alert_message(
+                            f"[异步训练] 完成: 处理 {stats.get('stations_processed', 0)} 个站点, 新训练 {stats.get('new_stations_trained', 0)} 个",
+                            "info"
+                        )
+                elif task_name == "weight_update":
+                    stats = result.get("result", {})
+                    if stats:
+                        self.add_alert_message(
+                            f"[权重更新] 完成: 更新 {stats.get('stations_updated', 0)} 个站点权重",
+                            "info"
+                        )
+        
+        self.root.after(0, update_ui)
+    
+    def _check_and_trigger_conditional_route_recalc(self):
+        if not self.path_recommender or not self.async_engine:
+            return
+        
+        monitored_route = self.path_recommender.get_monitored_route()
+        if not monitored_route:
+            return
+        
+        route_path = monitored_route.get("path", [])
+        
+        trigger_result = self.async_engine.check_and_trigger_route_recalculation(
+            monitored_route_exists=True,
+            high_risk_stations=self._high_risk_stations_cache,
+            current_weights=self._last_aggregated_weights,
+            route_path=route_path
+        )
+        
+        return trigger_result
+    
+    def _execute_conditional_route_recalculation(self):
+        if not self.path_recommender:
+            return
+        
+        monitored_route = self.path_recommender.get_monitored_route()
+        if not monitored_route:
+            return
+        
+        try:
+            threshold = float(self.alert_threshold_var.get())
+        except ValueError:
+            threshold = 70.0
+        
+        period = monitored_route.get("period", "平峰")
+        
+        def on_route_changed(result):
+            if result["path_changed"]:
+                old_path_str = " -> ".join(result["old_path"])
+                new_path_str = " -> ".join(result["new_path"])
+                
+                self.root.after(0, lambda: self._notify_route_change(
+                    old_path=old_path_str,
+                    new_path=new_path_str,
+                    reason=result["reason"],
+                    new_recommendation=result["new_recommendation"]
+                ))
+        
+        result = self.path_recommender.check_route_risk_and_recalculate(
+            risk_threshold=threshold,
+            period=period,
+            notify_callback=on_route_changed
+        )
+        
+        if result and result["path_changed"]:
+            if self.async_engine:
+                self.async_engine.record_route_recalculation()
+            
+            self.root.after(0, self._refresh_path_display)
+            
+            self.add_alert_message(
+                f"[条件触发重算] 路线已更新，原因: {result.get('reason', '未知')}",
+                "danger"
+            )
+        else:
+            self.add_alert_message(
+                "[条件触发重算] 检查完成，路线无需调整",
+                "info"
+            )
+        
+        return result
     
     def _determine_current_period(self) -> str:
         hour = datetime.now().hour
