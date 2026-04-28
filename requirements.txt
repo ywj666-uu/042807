@@ -1,0 +1,16 @@
+# 城市脉搏 - 地铁通勤智能分析与可视化平台
+# 依赖包列表
+
+# 数据处理
+pandas>=1.3.0
+numpy>=1.19.0
+
+# 网络分析
+networkx>=2.5
+
+# 数据可视化
+matplotlib>=3.3.0
+seaborn>=0.11.0
+
+# 注意：Tkinter是Python标准库，不需要额外安装
+# 但在某些Linux发行版中可能需要单独安装 python3-tk
