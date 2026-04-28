@@ -42,10 +42,22 @@ from async_event_engine import (
     EventType,
     Event,
     DataBatch,
-    SlidingWindowManager,
     WeightChangeDetector,
-    RouteRecalculationTrigger,
-    AsyncBatchProcessor
+    RouteRecalculationTrigger
+)
+
+from adaptive_window_fusion import (
+    AdaptiveWindowManager,
+    MultiSourceDataFusionEngine,
+    AdaptiveFusionEventEngine,
+    QLearningAgent,
+    WindowAction,
+    VolatilityLevel,
+    IceConditionLevel,
+    SnowConditionLevel,
+    FusionDataSource,
+    WindowState,
+    IceRoadCondition
 )
 
 
@@ -68,10 +80,14 @@ class RealTimeMetroApp(MetroVisualizationApp):
         self.realtime_update_counter = 0
         
         self.async_engine: Optional[AsyncEventEngine] = None
-        self._async_engine_initialized = False
+        self.adaptive_fusion_engine: Optional[AdaptiveFusionEventEngine] = None
+        self._engine_initialized = False
         
         self._last_aggregated_weights: Dict[str, float] = {}
         self._high_risk_stations_cache: List[str] = []
+        
+        self._fusion_weights: Dict[str, float] = {}
+        self._ice_hazard_detected: bool = False
         
         super().__init__(root)
     
@@ -258,7 +274,9 @@ class RealTimeMetroApp(MetroVisualizationApp):
             self.realtime_stream.start()
             self.alert_system.start_monitoring()
             
-            if self.async_engine:
+            if self.adaptive_fusion_engine:
+                self.adaptive_fusion_engine.start()
+            elif self.async_engine:
                 self.async_engine.start()
             
             self.is_realtime_mode = True
@@ -268,7 +286,11 @@ class RealTimeMetroApp(MetroVisualizationApp):
             
             self.add_alert_message("实时模式已启动！", "info")
             self.add_alert_message(f"更新间隔: {interval}秒, 预警阈值: {threshold}%", "info")
-            self.add_alert_message(f"架构: 异步事件驱动 + 5秒滑动窗口 + 条件触发", "info")
+            
+            if self.adaptive_fusion_engine:
+                self.add_alert_message("架构: 动态自适应窗口 + 多源融合 + RL智能", "info")
+            else:
+                self.add_alert_message(f"架构: 异步事件驱动 + 5秒滑动窗口 + 条件触发", "info")
             
             self.status_label.config(text="实时模式已启动")
             
@@ -285,6 +307,10 @@ class RealTimeMetroApp(MetroVisualizationApp):
         self.status_label.config(text="正在停止实时模式...")
         
         try:
+            if self.adaptive_fusion_engine:
+                self.adaptive_fusion_engine.stop()
+                self._engine_initialized = False
+                
             if self.async_engine:
                 self.async_engine.stop()
                 self._async_engine_initialized = False
@@ -306,7 +332,21 @@ class RealTimeMetroApp(MetroVisualizationApp):
                 stats = self.alert_system.get_stats()
                 self.add_alert_message(f"本次会话统计: {stats['total_alerts_generated']} 个预警", "info")
             
-            if self.async_engine:
+            if self.adaptive_fusion_engine:
+                engine_stats = self.adaptive_fusion_engine.get_stats()
+                self.add_alert_message(
+                    f"自适应引擎: 窗口调整 {engine_stats['window_manager']['window_counter']} 个",
+                    "info"
+                )
+                if "fusion_engine" in engine_stats:
+                    hazardous = engine_stats.get("hazardous_stations", [])
+                    if hazardous:
+                        self.add_alert_message(
+                            f"冰雪特情: {len(hazardous)} 个危险站点",
+                            "warning"
+                        )
+            
+            elif self.async_engine:
                 engine_stats = self.async_engine.get_stats()
                 self.add_alert_message(
                     f"异步引擎: {engine_stats['batch_processor']['completed_tasks_count']} 个任务完成", 
@@ -328,48 +368,32 @@ class RealTimeMetroApp(MetroVisualizationApp):
                 pass
     
     def _init_async_engine(self, threshold: float):
-        if self._async_engine_initialized:
+        if self._engine_initialized:
             return
             
-        self.async_engine = AsyncEventEngine(
-            window_duration_seconds=5.0,
+        self.adaptive_fusion_engine = AdaptiveFusionEventEngine(
+            enable_rl=True,
+            enable_fusion=True,
+            initial_window_seconds=5.0,
             congestion_threshold=threshold,
             significant_change_threshold=15.0,
             max_workers=4
         )
         
-        self.async_engine.register_handler(
-            "batch_training", 
-            self._async_batch_training_handler
-        )
-        self.async_engine.register_handler(
-            "weight_update", 
-            self._async_weight_update_handler
+        self.adaptive_fusion_engine.window_manager.on_window_closed(
+            self._on_adaptive_window_closed
         )
         
-        self.async_engine.subscribe(
-            EventType.WINDOW_CLOSED,
-            self._on_window_closed_event
-        )
-        self.async_engine.subscribe(
-            EventType.HIGH_RISK_DETECTED,
-            self._on_high_risk_event
-        )
-        self.async_engine.subscribe(
-            EventType.WEIGHT_SIGNIFICANT_CHANGE,
-            self._on_weight_change_event
-        )
-        self.async_engine.subscribe(
-            EventType.ROUTE_RECALCULATION_NEEDED,
-            self._on_route_recalc_needed_event
-        )
-        self.async_engine.subscribe(
-            EventType.BATCH_PROCESSING_COMPLETE,
-            self._on_batch_complete_event
-        )
+        if self.adaptive_fusion_engine.fusion_engine:
+            self.adaptive_fusion_engine.fusion_engine.register_fusion_callback(
+                self._on_fusion_data_update
+            )
         
-        self._async_engine_initialized = True
-        self.add_alert_message("[异步引擎] 初始化完成，5秒滑动窗口已启动", "info")
+        self._engine_initialized = True
+        self.add_alert_message("[自适应融合引擎] 初始化完成", "info")
+        self.add_alert_message(f"  - 动态窗口: 1-5秒自适应", "info")
+        self.add_alert_message(f"  - 脉冲模式: 波动率≥25%时自动压缩", "info")
+        self.add_alert_message(f"  - 多源融合: 气象局+路面传感器已启用", "info")
         
     def on_realtime_data(self, data_points: List[RealTimeData]):
         for dp in data_points:
@@ -377,7 +401,10 @@ class RealTimeMetroApp(MetroVisualizationApp):
         
         self.realtime_update_counter += 1
         
-        if self.async_engine and self._async_engine_initialized:
+        if self.adaptive_fusion_engine and self._engine_initialized:
+            for dp in data_points:
+                self.adaptive_fusion_engine.submit_data(dp)
+        elif self.async_engine and self._async_engine_initialized:
             for dp in data_points:
                 self.async_engine.submit_data(dp)
         else:
@@ -764,8 +791,10 @@ class RealTimeMetroApp(MetroVisualizationApp):
         )
         
         if result and result["path_changed"]:
-            if self.async_engine:
-                self.async_engine.record_route_recalculation()
+            if self.adaptive_fusion_engine:
+                self.adaptive_fusion_engine.route_trigger.record_recalculation()
+            elif self.async_engine:
+                self.async_engine.route_trigger.record_recalculation()
             
             self.root.after(0, self._refresh_path_display)
             
@@ -777,6 +806,232 @@ class RealTimeMetroApp(MetroVisualizationApp):
             self.add_alert_message(
                 "[条件触发重算] 检查完成，路线无需调整",
                 "info"
+            )
+        
+        return result
+    
+    def _on_adaptive_window_closed(self, batch: Any, window_state: Any):
+        def update_ui():
+            window_info = window_state.window_duration_seconds
+            volatility = window_state.volatility_level.value
+            action = window_state.action_taken.value
+            
+            msg = f"[动态窗口] {batch.batch_id}: {batch.total_points}点, 窗口:{window_info:.1f}秒, 波动率:{volatility}"
+            self.add_alert_message(msg, "info")
+            
+            if window_state.action_taken in [WindowAction.SHRINK, WindowAction.EXPAND]:
+                self.add_alert_message(
+                    f"  窗口{action}: 从{window_state.window_duration_seconds:.1f}秒调整",
+                    "info"
+                )
+            
+            if self.adaptive_fusion_engine and self.adaptive_fusion_engine.window_manager._pulse_mode_active:
+                self.add_alert_message(
+                    "  ⚠️ 脉冲模式激活: 检测到数据波动率飙升，窗口压缩至1秒",
+                    "warning"
+                )
+        
+        self.root.after(0, update_ui)
+        
+        self._process_batch_training(batch)
+        self._process_batch_weight_update(batch)
+        self._async_risk_detection()
+        self._check_fusion_trigger()
+    
+    def _process_batch_training(self, batch: Any):
+        if not self.prediction_manager:
+            return
+        
+        aggregates = batch.get_station_aggregates()
+        
+        training_data = []
+        for station, agg in aggregates.items():
+            training_data.append({
+                "station_name": station,
+                "timestamp": batch.end_time,
+                "congestion_index": agg["avg"],
+                "total_flow": agg["count"] * 100
+            })
+        
+        if not training_data:
+            return
+        
+        import pandas as pd
+        df = pd.DataFrame(training_data)
+        
+        trained_count = 0
+        for station in df["station_name"].unique():
+            if station not in self.prediction_manager.predictors:
+                station_df = df[df["station_name"] == station]
+                if len(station_df) >= 1:
+                    try:
+                        self.prediction_manager.train_station(station, station_df)
+                        trained_count += 1
+                    except Exception as e:
+                        print(f"[自适应训练] 训练 {station} 失败: {e}")
+        
+        if trained_count > 0:
+            self.root.after(0, lambda: self.add_alert_message(
+                f"[自适应训练] 新训练 {trained_count} 个站点模型",
+                "info"
+            ))
+    
+    def _process_batch_weight_update(self, batch: Any):
+        if not self.path_recommender:
+            return
+        
+        aggregates = batch.get_station_aggregates()
+        
+        current_period = self._determine_current_period()
+        
+        realtime_weights = {}
+        for station, agg in aggregates.items():
+            realtime_weights[station] = agg["latest"]
+        
+        self._last_aggregated_weights = dict(realtime_weights)
+        
+        if realtime_weights:
+            self.path_recommender.inject_prediction_weights(
+                prediction_data=realtime_weights,
+                period=current_period,
+                merge_strategy="prediction_bias"
+            )
+    
+    def _on_fusion_data_update(self, weight_adjustments: Dict[str, float]):
+        def update_ui():
+            if weight_adjustments:
+                max_multiplier = max(weight_adjustments.values()) if weight_adjustments else 1.0
+                
+                self.add_alert_message(
+                    f"[多源融合] 检测到冰雪特情，{len(weight_adjustments)} 个站点权重调整",
+                    "warning"
+                )
+                self.add_alert_message(
+                    f"  最大权重乘数: {max_multiplier:.1f}x",
+                    "warning"
+                )
+                
+                if max_multiplier >= 3.0:
+                    self.add_alert_message(
+                        "  ⚠️ 危险级别: 地面接驳权重提升300%，已触发路径重算",
+                        "danger"
+                    )
+                    
+                    self._ice_hazard_detected = True
+                    self._fusion_weights = dict(weight_adjustments)
+                    
+                    self._inject_fusion_weights()
+                    self._force_route_recalculation_for_ice()
+        
+        self.root.after(0, update_ui)
+    
+    def _check_fusion_trigger(self):
+        if not self.adaptive_fusion_engine or not self.adaptive_fusion_engine.fusion_engine:
+            return
+        
+        monitored_route = self.path_recommender.get_monitored_route() if self.path_recommender else None
+        route_path = monitored_route.get("path", []) if monitored_route else []
+        
+        needs_recalc, details = self.adaptive_fusion_engine.check_fusion_trigger(route_path)
+        
+        if needs_recalc:
+            def notify():
+                affected = details.get("affected_stations", [])
+                max_mult = details.get("max_weight_multiplier", 1.0)
+                
+                self.add_alert_message(
+                    f"[冰雪特情] 监控路线中 {len(affected)} 个站点危险",
+                    "danger"
+                )
+                self.add_alert_message(
+                    f"  权重乘数: {max_mult:.1f}x, 触发路径重算",
+                    "danger"
+                )
+                
+                self._inject_fusion_weights()
+                self._force_route_recalculation_for_ice()
+            
+            self.root.after(0, notify)
+    
+    def _inject_fusion_weights(self):
+        if not self.path_recommender:
+            return
+        
+        fusion_weights = {}
+        
+        if self.adaptive_fusion_engine:
+            fusion_weights = self.adaptive_fusion_engine.get_fusion_weight_adjustments()
+        
+        if not fusion_weights:
+            return
+        
+        current_period = self._determine_current_period()
+        
+        base_weights = dict(self._last_aggregated_weights) if self._last_aggregated_weights else {}
+        
+        adjusted_weights = {}
+        for station, base in base_weights.items():
+            multiplier = fusion_weights.get(station, 1.0)
+            adjusted_weights[station] = base * multiplier
+        
+        for station, multiplier in fusion_weights.items():
+            if station not in adjusted_weights:
+                adjusted_weights[station] = 50.0 * multiplier
+        
+        if adjusted_weights:
+            self.path_recommender.inject_prediction_weights(
+                prediction_data=adjusted_weights,
+                period=current_period,
+                merge_strategy="replace"
+            )
+            
+            self.add_alert_message(
+                f"[权重注入] 融合冰雪特情权重: {len(adjusted_weights)} 个站点",
+                "info"
+            )
+    
+    def _force_route_recalculation_for_ice(self):
+        if not self.path_recommender:
+            return
+        
+        monitored_route = self.path_recommender.get_monitored_route()
+        if not monitored_route:
+            return
+        
+        try:
+            threshold = float(self.alert_threshold_var.get())
+        except ValueError:
+            threshold = 70.0
+        
+        period = monitored_route.get("period", "平峰")
+        
+        def on_route_changed(result):
+            if result["path_changed"]:
+                old_path_str = " -> ".join(result["old_path"])
+                new_path_str = " -> ".join(result["new_path"])
+                
+                self.root.after(0, lambda: self._notify_route_change(
+                    old_path=old_path_str,
+                    new_path=new_path_str,
+                    reason=f"冰雪特情: {result['reason']}",
+                    new_recommendation=result["new_recommendation"]
+                ))
+        
+        result = self.path_recommender.check_route_risk_and_recalculate(
+            risk_threshold=threshold,
+            period=period,
+            notify_callback=on_route_changed
+        )
+        
+        if result and result["path_changed"]:
+            if self.adaptive_fusion_engine:
+                self.adaptive_fusion_engine.route_trigger.record_recalculation()
+            
+            self.root.after(0, self._refresh_path_display)
+            
+            self.add_alert_message(
+                f"[冰雪特情重算] 路线已更新，原因: {result.get('reason', '未知')}",
+                "danger"
             )
         
         return result
