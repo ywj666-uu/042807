@@ -10,6 +10,8 @@ V2X 车路云一体化集成模块
 2. 自动驾驶接驳调度
 3. 多模式融合路径规划（地铁 + 自动驾驶接驳）
 4. 车路云一体化协同
+5. 时空窗协同路径规划
+6. GLOSA 绿波车速引导
 
 作者：城市脉搏团队 - 长春双智专供版
 """
@@ -18,12 +20,29 @@ import threading
 import time
 import json
 import math
+import random
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, List, Optional, Callable, Any, Tuple
 from collections import defaultdict, deque
 from abc import ABC, abstractmethod
+
+try:
+    from spatio_temporal_glosa import (
+        SignalPhaseTimingManager,
+        GreenLightProbabilityEngine,
+        GLOSAController,
+        SpatioTemporalPathPlanner,
+        ChangchunV2XCoordinator,
+        GLOSAAdvisory,
+        GreenLightProbability,
+        SpatioTemporalPathResult
+    )
+    SPATIO_TEMPORAL_AVAILABLE = True
+except ImportError as e:
+    SPATIO_TEMPORAL_AVAILABLE = False
+    print(f"[V2XIntegration] 时空窗协同模块导入失败: {e}")
 
 
 class V2XMessageType(Enum):
@@ -1127,8 +1146,21 @@ class ChangchunSmartCityIntegration:
             v2x_manager=self.v2x_manager
         )
         
+        self.spatio_temporal_coordinator: Optional[ChangchunV2XCoordinator] = None
+        self._init_spatio_temporal()
+        
         self._is_running = False
         self._status_callbacks: List[Callable] = []
+        
+    def _init_spatio_temporal(self):
+        if not SPATIO_TEMPORAL_AVAILABLE:
+            return
+            
+        self.spatio_temporal_coordinator = ChangchunV2XCoordinator(
+            v2x_manager=self.v2x_manager,
+            shuttle_manager=self.shuttle_manager,
+            base_planner=self.multi_modal_planner
+        )
         
     def register_status_callback(self, callback: Callable):
         if callback not in self._status_callbacks:
@@ -1150,14 +1182,27 @@ class ChangchunSmartCityIntegration:
         self.v2x_manager.start_simulation()
         self.shuttle_manager.start_dispatch()
         
-        self._notify_status("长春双智试点集成已启动", {
-            "v2x": "running",
-            "shuttle_dispatch": "running"
-        })
+        if self.spatio_temporal_coordinator:
+            self.spatio_temporal_coordinator.start()
+            self._notify_status("长春双智试点集成已启动", {
+                "v2x": "running",
+                "shuttle_dispatch": "running",
+                "spatio_temporal": "active",
+                "glosa_controller": "active"
+            })
+        else:
+            self._notify_status("长春双智试点集成已启动", {
+                "v2x": "running",
+                "shuttle_dispatch": "running",
+                "spatio_temporal": "unavailable"
+            })
         
     def stop(self):
         self._is_running = False
         
+        if self.spatio_temporal_coordinator:
+            self.spatio_temporal_coordinator.stop()
+            
         self.v2x_manager.stop_simulation()
         self.shuttle_manager.stop_dispatch()
         
@@ -1167,7 +1212,7 @@ class ChangchunSmartCityIntegration:
         shuttles = self.shuttle_manager.get_all_shuttles()
         available = self.shuttle_manager.get_available_shuttles()
         
-        return {
+        status = {
             "is_running": self._is_running,
             "shuttles": {
                 "total": len(shuttles),
@@ -1177,6 +1222,12 @@ class ChangchunSmartCityIntegration:
             "routes": [r.to_dict() for r in self.shuttle_manager.get_all_routes()],
             "stops": [s.to_dict() for s in self.shuttle_manager.get_all_stops()]
         }
+        
+        if self.spatio_temporal_coordinator:
+            st_status = self.spatio_temporal_coordinator.get_system_status()
+            status["spatio_temporal"] = st_status
+            
+        return status
     
     def request_shuttle_pickup(self,
                                 from_stop_name: str,
@@ -1215,6 +1266,108 @@ class ChangchunSmartCityIntegration:
         
         return [r.to_dict() for r in results]
     
+    def plan_spatio_temporal_journey(self,
+                                      origin: str,
+                                      destination: str,
+                                      include_comparison: bool = True) -> Dict[str, Any]:
+        
+        if not self.spatio_temporal_coordinator:
+            return {
+                "success": False,
+                "reason": "spatio_temporal_unavailable",
+                "message": "时空窗协同模块未加载"
+            }
+            
+        st_result = self.spatio_temporal_coordinator.plan_spatio_temporal_journey(
+            origin, destination
+        )
+        
+        if not st_result:
+            return {
+                "success": False,
+                "reason": "planning_failed",
+                "message": "时空窗路径规划失败"
+            }
+            
+        result = {
+            "success": True,
+            "spatio_temporal_path": st_result.to_dict()
+        }
+        
+        if include_comparison:
+            comparison = self.spatio_temporal_coordinator.get_comparison_report(
+                origin, destination
+            )
+            result["comparison"] = comparison
+            
+        return result
+    
+    def get_green_light_probability(self,
+                                     intersection_id: str,
+                                     distance_meters: float,
+                                     current_speed_mps: float = 8.33,
+                                     vehicle_id: str = "query") -> Dict[str, Any]:
+        
+        if not self.spatio_temporal_coordinator:
+            return {
+                "success": False,
+                "reason": "spatio_temporal_unavailable",
+                "message": "时空窗协同模块未加载"
+            }
+            
+        prob = self.spatio_temporal_coordinator.get_green_probability(
+            intersection_id, distance_meters, current_speed_mps, vehicle_id
+        )
+        
+        return {
+            "success": True,
+            "green_light_probability": prob.to_dict()
+        }
+    
+    def get_glosa_advisory(self,
+                            intersection_id: str,
+                            distance_meters: float,
+                            current_speed_mps: float = 8.33) -> Dict[str, Any]:
+        
+        if not self.spatio_temporal_coordinator:
+            return {
+                "success": False,
+                "reason": "spatio_temporal_unavailable",
+                "message": "时空窗协同模块未加载"
+            }
+            
+        advisory = self.spatio_temporal_coordinator.get_glosa_advisory(
+            intersection_id, distance_meters, current_speed_mps
+        )
+        
+        if advisory:
+            return {
+                "success": True,
+                "glosa_advisory": advisory.to_dict()
+            }
+        else:
+            return {
+                "success": False,
+                "reason": "no_advisory_available",
+                "message": "无法获取 GLOSA 建议"
+            }
+    
+    def get_active_glosa_advisories(self) -> Dict[str, Any]:
+        
+        if not self.spatio_temporal_coordinator:
+            return {
+                "success": False,
+                "reason": "spatio_temporal_unavailable"
+            }
+            
+        advisories = self.spatio_temporal_coordinator.glosa_controller.get_active_advisories()
+        
+        return {
+            "success": True,
+            "active_advisories_count": len(advisories),
+            "advisories": [a.to_dict() for a in advisories]
+        }
+    
     def get_shuttle_eta_at_stop(self, stop_name: str) -> Dict[str, Any]:
         stop_id = None
         for stop in self.shuttle_manager.get_all_stops():
@@ -1226,3 +1379,19 @@ class ChangchunSmartCityIntegration:
             return {"success": False, "reason": "stop_not_found"}
             
         return self.multi_modal_planner.get_shuttle_eta(stop_id)
+
+
+class V2XSPATSubscriber(V2XDataSubscriber):
+    
+    def __init__(self, signal_manager: SignalPhaseTimingManager):
+        self.signal_manager = signal_manager
+        
+    def on_bsm_received(self, message: BSMMessage):
+        pass
+        
+    def on_spat_received(self, message: SPATMessage):
+        if SPATIO_TEMPORAL_AVAILABLE:
+            self.signal_manager.update_from_spat(message)
+            
+    def on_rsi_received(self, message: RSIMessage):
+        pass
